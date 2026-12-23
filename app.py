@@ -13,16 +13,21 @@ from forex.market_sessions import current_session, is_forex_market_open, session
 from forex.ml_sync import (
     backfill_reconciliation, expected_prediction_date, implied_direction,
     last_completed_session_date, live_progress, reconcile_due, reconcile_session,
-    sync_due, sync_predictions,
+    stale_base_date, sync_due, sync_predictions,
 )
 from forex.alerts import make_sink
 from forex.model import MIN_TRAIN_SAMPLES
 from forex.models import ScanRequest
-from forex.oanda import OandaClient
+from forex.oanda import OandaAuthError, OandaClient
 from forex.pairs import UNIVERSE_MAP, format_pair, tradingview_url
+from forex.rates import (
+    currency_table, expected_rates_date, pair_table, stale_rates, sync_rates,
+)
 from forex.scanner import run_scan
+from forex.signals import _MAX_COST_RATIO, _MIN_STOP_PIPS, _RR, _STOP_ATR_MULT_BY_TF
 from forex.storage import Storage
 from forex.strength import calculate_strength, CURRENCIES
+from forex.timeutil import parse_ts
 from forex.training import evaluate_and_fit, gate_summary, save_candidate
 
 st.set_page_config(
@@ -116,6 +121,7 @@ def _init_state() -> None:
         "custom_pairs_raw": prefs.get("custom_pairs_raw", ""),
         "table_rows": prefs.get("table_rows", DEFAULT_TABLE_ROWS),
         "signal_timeframe": prefs.get("signal_timeframe", "M15"),
+        "max_spread_pips": prefs.get("max_spread_pips", 2.0),
         "alerts_enabled": prefs.get("alerts_enabled", True),
         "alert_webhook": prefs.get("alert_webhook", ""),
         "auto_refresh_count_last": 0,
@@ -242,6 +248,9 @@ def _fetch_live_mids(pairs: tuple, api_key: str, account_id: str, env: str) -> d
 
     try:
         return {"prices": _mids(pairs), "unavailable": [], "error": None}
+    except OandaAuthError as exc:
+        # The key was refused, so asking again pair by pair cannot help.
+        return {"prices": {}, "unavailable": [], "error": str(exc)}
     except Exception as batch_exc:
         prices, unavailable = {}, []
         for pair in pairs:
@@ -254,6 +263,39 @@ def _fetch_live_mids(pairs: tuple, api_key: str, account_id: str, env: str) -> d
             # bad instrument, so report it instead of blaming every pair.
             return {"prices": {}, "unavailable": [], "error": str(batch_exc)}
         return {"prices": prices, "unavailable": unavailable, "error": None}
+
+
+def _ago(value) -> str:
+    """"2 days 3 h ago" for a timestamp string, or "unknown"."""
+    when = parse_ts(value)
+    if when is None:
+        return "unknown"
+    minutes = max(0, int((datetime.now(timezone.utc) - when).total_seconds() // 60))
+    days, hours = minutes // 1440, minutes % 1440 // 60
+    if days:
+        return f"{days} day{'s' if days > 1 else ''} {hours} h ago"
+    return f"{hours} h {minutes % 60} min ago" if hours else f"{minutes} min ago"
+
+
+def _render_feed_banner(storage: Storage) -> None:
+    """Red banner while scans cannot reach the price feed. Nothing when it is up."""
+    state = storage.load_feed_state()
+    if not state["consecutive_failures"]:
+        return
+    last = storage.load_last_quote_time()
+    when = parse_ts(last)
+    stamp = f"{when:%Y-%m-%d %H:%M} UTC ({_ago(last)})" if when else "none stored"
+    saved_key = st.session_state.get("oanda_api_key")
+    override = (
+        "The dashboard is using the API key saved in the sidebar, which overrides `.env`. "
+        "Paste the new key there, or clear the box to use `.env`.\n\n"
+        if saved_key and saved_key != get_settings().oanda_api_key else ""
+    )
+    st.error(
+        f"**Price feed down. No signals or alerts are being produced.**\n\n"
+        f"{state['last_error']}\n\n{override}"
+        f"Last good price: {stamp}. Failed scans in a row: {state['consecutive_failures']}."
+    )
 
 
 def _live_ml_prices(df: pd.DataFrame, settings: AppSettings) -> tuple:
@@ -325,6 +367,15 @@ def _render_ml_prediction_box(settings: AppSettings, storage: Storage) -> None:
                 else:
                     st.info("No ML predictions mirrored yet — click **Sync now**.")
             return
+
+        reused = stale_base_date(storage)
+        if reused:
+            st.warning(
+                f"These predictions were made from old prices: every pair's base close is "
+                f"identical to the {reused} run, so the {rows[0]['prediction_date']} close "
+                f"had not been loaded yet. The direction and the move since the close are "
+                f"measured from the wrong price."
+            )
 
         df = pd.DataFrame(rows)
         df["Direction"] = df["predicted_signal"].apply(_ml_signal_badge)
@@ -698,9 +749,8 @@ def _render_sidebar() -> tuple:
     if oanda_env != st.session_state.oanda_env:
         st.session_state.oanda_env = oanda_env
 
-    api_ok = bool(api_key)
-    if api_ok:
-        st.sidebar.success("API key set")
+    if api_key or get_settings().oanda_api_key:
+        st.sidebar.success("API key set" if api_key else "API key set (from .env)")
     else:
         st.sidebar.error("Enter your OANDA API key")
 
@@ -738,7 +788,11 @@ def _render_sidebar() -> tuple:
 
     # Scan settings
     st.sidebar.subheader("Scan Settings")
-    max_spread = st.sidebar.slider("Max spread (pips)", 0.5, 5.0, 2.0, 0.1)
+    max_spread = st.sidebar.slider(
+        "Max spread (pips)", 0.5, 5.0, float(st.session_state.max_spread_pips), 0.1,
+        help="Also used by the background alert runner, the next time it starts.",
+    )
+    st.session_state.max_spread_pips = max_spread
     signal_mode = st.sidebar.selectbox(
         "Signal mode",
         ["All", "Momentum", "Mean Reversion", "Session Breakout"],
@@ -822,7 +876,9 @@ def _render_sidebar() -> tuple:
 
     # Save prefs
     _save_prefs({
-        "oanda_api_key": api_key,
+        # Never a copy of the .env key: a saved key overrides .env, so a copy would keep
+        # the old token in use after .env is updated.
+        "oanda_api_key": "" if api_key == get_settings().oanda_api_key else api_key,
         "oanda_account_id": account_id,
         "oanda_env": oanda_env,
         "auto_refresh": auto_refresh,
@@ -831,6 +887,7 @@ def _render_sidebar() -> tuple:
         "custom_pairs_raw": st.session_state.custom_pairs_raw,
         "table_rows": table_rows,
         "signal_timeframe": signal_timeframe,
+        "max_spread_pips": max_spread,
         "alerts_enabled": alerts_enabled,
         "alert_webhook": webhook_url,
     })
@@ -859,14 +916,119 @@ def _alert_sinks() -> list:
     return [sink] if sink else []
 
 
+def _gate_record(storage: Storage) -> str:
+    """The gate's own live results in a sentence, so the claim cannot go out of date."""
+    perf = storage.load_gate_performance(FEATURE_VERSION)
+    passed, rejected = perf["passed"], perf["rejected"]
+    if not passed:
+        return "No resolved trades yet, so there is no live record to show."
+    text = (
+        f"Live since {passed['since']}: {passed['trades']} resolved trades passed the gate, "
+        f"winning {passed['win_rate']:.1%} for {passed['avg_r']:+.3f}R each after spread"
+    )
+    if rejected:
+        share = passed["trades"] / (passed["trades"] + rejected["trades"])
+        text += (
+            f". The {rejected['trades']} it rejected averaged {rejected['avg_r']:+.3f}R. "
+            f"It passes about {share:.0%} of setups"
+        )
+    if passed["avg_r"] <= 0:
+        text += ". **These setups have lost money on average so far**"
+    return text + "."
+
+
+def _render_rates_tab(settings: AppSettings, storage: Storage, pairs: list) -> None:
+    st.subheader("Interest rates")
+    st.caption(
+        "Context and holding cost only. Rates are not part of the score, the quality "
+        "gate or the realtime model."
+    )
+    try:
+        result = sync_rates(storage, settings)
+    except Exception as exc:  # a data-source problem must not blank the page
+        result = {"status": "error", "reason": str(exc)}
+    if result["status"] == "error":
+        st.warning(f"Could not refresh rates from SQL Server: {result['reason']}")
+
+    rows = storage.load_central_bank_rates()
+    table = currency_table(rows)
+    if not rows:
+        st.info(
+            "No central bank rates mirrored yet."
+            if settings.ml_source_configured else
+            "SQL Server is not configured, so central bank rates are unavailable."
+        )
+    else:
+        newest = storage.load_rates_max_date()
+        if newest < expected_rates_date().isoformat():
+            st.warning(
+                f"The daily rates job has not written anything since {newest}. "
+                f"Check `logs\\rates_ingestion.log` in the sqlserver_copilot_forex folder."
+            )
+        old = stale_rates(table)
+        if old:
+            st.warning("Out of date or missing: " + ", ".join(old) + ".")
+        ccy = pd.DataFrame([{
+            "Currency": r["ccy"],
+            "Policy rate": r["policy_rate"],
+            "Policy date": r["policy_rate_obs_date"],
+            "Policy age (days)": r["policy_rate_status"]["age_days"],
+            "10Y yield": r["yield_10y"],
+            "10Y date": r["yield_10y_obs_date"],
+            "10Y age (days)": r["yield_10y_status"]["age_days"],
+            "Status": "⚠️ Stale" if (r["policy_rate_status"]["stale"]
+                                    or r["yield_10y_status"]["stale"]) else "OK",
+        } for r in table])
+        st.dataframe(
+            ccy, use_container_width=True, hide_index=True, height=_grid_height(len(ccy)),
+            column_config={
+                "Policy rate": st.column_config.NumberColumn(format="%.2f%%"),
+                "10Y yield": st.column_config.NumberColumn(format="%.2f%%"),
+                "10Y date": st.column_config.TextColumn(
+                    help="USD and EUR are daily. The others are monthly averages, dated "
+                         "the 1st and published around six weeks later, so 50 to 80 days "
+                         "old is normal for them."),
+            },
+        )
+
+    st.markdown("**Cost of holding a pair past 17:00 New York time**")
+    financing = storage.load_financing()
+    if not financing:
+        st.info("No OANDA financing rates yet. They load with the next successful scan.")
+    prices = {q["pair"]: (q["bid"] + q["ask"]) / 2 for q in storage.load_latest_quotes()
+              if q.get("bid") is not None and q.get("ask") is not None}
+    pdf = pd.DataFrame(pair_table(pairs, table, financing, prices))
+    if pdf.empty:
+        return
+    pdf["pair"] = pdf["pair"].map(format_pair)
+    st.dataframe(
+        pdf.rename(columns={
+            "pair": "Pair", "policy_diff": "Policy diff", "yield_10y_diff": "10Y diff",
+            "long_pips": "Long, pips/night", "short_pips": "Short, pips/night",
+            "multi_day": "Extra nights",
+        }),
+        use_container_width=True, hide_index=True, height=_grid_height(len(pdf)),
+        column_config={
+            "Policy diff": st.column_config.NumberColumn(
+                format="%.2f", help="Base currency minus quote currency, percentage points."),
+            "10Y diff": st.column_config.NumberColumn(
+                format="%.2f", help="Base currency minus quote currency, percentage points."),
+            "Long, pips/night": st.column_config.NumberColumn(
+                format="%+.2f", help="Positive is paid to you, negative is charged. "
+                                     "Approximate, from OANDA's current rates."),
+            "Short, pips/night": st.column_config.NumberColumn(format="%+.2f"),
+            "Extra nights": st.column_config.TextColumn(
+                help="Days when more than one night is charged, usually to cover a weekend."),
+        },
+    )
+    if financing:
+        oldest = min(f["fetched_at"] for f in financing.values())
+        st.caption(f"OANDA financing fetched {_ago(oldest)}.")
+
+
 def _render_alerts_tab(storage: Storage) -> None:
     st.subheader("Alerts")
-    st.caption(
-        "Setups that cleared the entry-quality gate. Measured over 1,003 trades "
-        "carrying features, gated entries won 52.3% against the 43.9% that RR 1.5 "
-        "needs at a 10% cost ratio — versus 39.2% ungated. The gate keeps roughly "
-        "one setup in twelve, so a quiet feed is the system working."
-    )
+    st.caption("Setups that cleared the entry-quality gate. " + _gate_record(storage))
 
     window = st.selectbox(
         "Window", [("Last 24 hours", 1440), ("Last 3 days", 4320),
@@ -984,11 +1146,18 @@ def _page_scanner(
             try:
                 summary = run_scan(settings, storage, request, alert_sinks=_alert_sinks())
                 st.session_state.auto_refresh_count_last = auto_count or 0
-                st.success(
-                    f"Scan complete — {summary.pairs_scanned} pairs, "
-                    f"{summary.signals_found} signals, "
-                    f"{summary.alerts_raised} alerts, {summary.errors} errors"
-                )
+                if not summary.feed_error:       # the banner below reports a failure
+                    st.success(
+                        f"Scan complete — {summary.pairs_scanned} pairs, "
+                        f"{summary.signals_found} signals, "
+                        f"{summary.alerts_raised} alerts, {summary.errors} errors"
+                    )
+                    if summary.stale_pairs:
+                        st.warning(
+                            f"{summary.stale_pairs} of {summary.pairs_scanned} pairs have no "
+                            f"live price (market closed or old quotes), so they cannot "
+                            f"raise signals or alerts. See risk_notes for the reason."
+                        )
                 # Surface new alerts immediately rather than waiting for the operator
                 # to notice a tab badge — this is the "near real-time" half of the job.
                 for row in storage.load_alerts(limit=summary.alerts_raised or 0,
@@ -1002,14 +1171,19 @@ def _page_scanner(
             except Exception as exc:
                 st.error(f"Scan failed: {exc}")
 
-    (tab_results, tab_alerts, tab_reconcile, tab_watchlist, tab_perf,
+    _render_feed_banner(storage)
+
+    (tab_results, tab_alerts, tab_rates, tab_reconcile, tab_watchlist, tab_perf,
      tab_model, tab_logs, tab_settings) = st.tabs(
-        ["Results", "Alerts", "Reconcile", "Watchlist", "Performance", "Model",
+        ["Results", "Alerts", "Rates", "Reconcile", "Watchlist", "Performance", "Model",
          "Scan Logs", "Settings"]
     )
 
     with tab_alerts:
         _render_alerts_tab(storage)
+
+    with tab_rates:
+        _render_rates_tab(settings, storage, selected_pairs)
 
     # ── Results tab ──────────────────────────────────────────────────────────
     with tab_results:
@@ -1019,7 +1193,11 @@ def _page_scanner(
 
         rows = storage.load_latest_snapshots()
         if not rows:
-            st.info("No scan results yet. Click 'Run Scan' to start.")
+            st.info(
+                "No scan results to show while the price feed is down."
+                if storage.load_feed_state()["consecutive_failures"] else
+                "No scan results yet. Click 'Run Scan' to start."
+            )
         else:
             df = pd.DataFrame(rows)
 
@@ -1034,8 +1212,11 @@ def _page_scanner(
 
             # Metrics row
             m1, m2, m3, m4 = st.columns(4)
-            last_run = storage.load_latest_scan_run()
+            last_run = storage.load_last_good_scan()
             last_ts = last_run.get("finished_at", "—") if last_run else "—"
+            if storage.load_feed_state()["consecutive_failures"]:
+                st.warning(f"Showing the last successful scan, from {_ago(last_ts)}. "
+                           f"These prices and signals are out of date.")
             m1.metric("Pairs Scanned", len(df))
             m2.metric("Actionable", len(df[df["trade_signal"].isin(["STRONG_BUY", "BUY_CANDIDATE", "STRONG_SHORT", "SHORT_CANDIDATE"])]))
             m3.metric("Avg Score", f"{df['total_score'].mean():.1f}")
@@ -1136,7 +1317,8 @@ def _page_scanner(
 
             # Column guide
             with st.expander("Column Guide"):
-                st.markdown("""
+                atr_mults = ", ".join(f"{m:g}× on {tf}" for tf, m in _STOP_ATR_MULT_BY_TF.items())
+                st.markdown(f"""
 | Column | Description |
 |--------|-------------|
 | pair | Currency pair (e.g. EUR/USD) — click to open its TradingView chart |
@@ -1148,9 +1330,9 @@ def _page_scanner(
 | momentum_score | EMA/MACD/RSI momentum component (0–40), weighted by regime |
 | reversion_score | RSI extreme/Bollinger Band component (0–40), weighted by regime |
 | session_score | Session quality/breakout component (0–20) |
-| suggested_entry / stop / target | ATR-based levels (stop max of 1.5×ATR, 8 pips, 8× spread; target 1.5× the stop) |
-| stop_pips / target_pips / rr_ratio | Risk in pips, reward in pips, reward:risk (1.5) |
-| cost_ratio | Spread as a fraction of the stop. Above 15% the setup is vetoed — cost outruns any edge |
+| suggested_entry / stop / target | ATR-based levels. Stop is a multiple of ATR ({atr_mults}), at least {_MIN_STOP_PIPS:g} pips, widened within limits when the spread is large; target is {_RR:g}× the stop |
+| stop_pips / target_pips / rr_ratio | Risk in pips, reward in pips, reward:risk ({_RR:g}) |
+| cost_ratio | Spread as a fraction of the stop. Above {_MAX_COST_RATIO:.0%} the setup is vetoed — cost outruns any edge |
 | adx14 | Trend strength: >25 trending, <18 ranging |
 | mtf_score | Higher-timeframe confirmation bonus (0=none, 15=PARTIAL, 30=FULL) |
 | mtf_confluence | FULL=H1 and H4 both agree, PARTIAL=one agrees and the other is flat, UNCONFIRMED=both flat, CONFLICT/OPPOSED=they disagree |
@@ -1434,7 +1616,7 @@ def _page_scanner(
 - The first time you cross **{MIN_TRAIN_SAMPLES}** resolved trades.
 - After editing `FEATURE_NAMES` in `forex/features.py` — bump `FEATURE_VERSION` and the
   scanner ignores the stale model (fails closed) until you retrain.
-- After changing `_RR`, `_STOP_ATR_MULT`, `_MIN_STOP_PIPS` or `_SPREAD_STOP_MULT` in
+- After changing `_RR`, `_STOP_ATR_MULT_BY_TF`, `_MIN_STOP_PIPS` or `_MAX_COST_RATIO` in
   `forex/signals.py`. Those change the stop/target geometry, so older labels describe a
   different bracket and the model would be fitting the wrong thing.
 
@@ -1743,6 +1925,8 @@ def _page_live_quotes(settings: AppSettings, storage: Storage, selected_pairs: l
             except Exception as exc:
                 st.error(f"Failed to fetch quotes: {exc}")
 
+    _render_feed_banner(storage)
+
     quotes = storage.load_latest_quotes()
     if not quotes:
         st.info("No live quotes yet. Click 'Fetch Quotes' or wait for auto-refresh.")
@@ -1777,7 +1961,7 @@ def _page_live_quotes(settings: AppSettings, storage: Storage, selected_pairs: l
         st.caption(
             f"Session:{session.replace('_', ' ')} | "
             f"Market open: {'Yes' if is_forex_market_open() else 'No (weekend)'} | "
-            f"Last refresh: {datetime.now(timezone.utc).strftime('%H:%M:%S UTC')}"
+            f"Newest quote: {_ago(storage.load_last_quote_time())}"
         )
 
 

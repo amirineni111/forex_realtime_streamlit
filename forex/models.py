@@ -20,6 +20,9 @@ class ForexQuote(BaseModel):
     ask: float
     spread_pips: float
     as_of: str
+    # OANDA's own flag. False on weekends and holidays, when the last price stays on
+    # the feed looking exactly like a live one.
+    tradeable: bool = True
 
 
 class ForexSnapshot(BaseModel):
@@ -114,3 +117,8 @@ class ScanSummary(BaseModel):
     # ≤ signals_found, and typically far below it — the gate keeps about a fifth of
     # what the rules propose, which is the point of having it.
     alerts_raised: int = 0
+    # Set when the feed itself failed (bad token, no connection), as opposed to one
+    # pair erroring. Nothing in such a scan is usable.
+    feed_error: Optional[str] = None
+    # Pairs whose price was too old or not tradeable, so nothing was armed on them.
+    stale_pairs: int = 0

@@ -35,6 +35,8 @@ from urllib.parse import urlparse
 
 import httpx
 
+from .rates import nightly_pips
+
 # Alerts for the same pair+direction inside this window are suppressed. Matches
 # Storage.REARM_COOLDOWN_MINUTES so the alert feed and the tracked-signal ledger
 # agree about what counts as "the same setup".
@@ -71,6 +73,8 @@ class Alert:
     warnings: List[str] = field(default_factory=list)
     created_at: str = ""
     as_of: Optional[str] = None
+    # Overnight financing in pips per night, + credited / - charged. Context only.
+    financing_pips_night: Optional[float] = None
 
     def __post_init__(self) -> None:
         if not self.created_at:
@@ -107,6 +111,8 @@ class Alert:
                 f"(spread {self.spread_pips:.1f}p) -> needs "
                 f"{(1 + self.cost_ratio) / (1 + (self.rr_ratio or 1.5)):.1%} win rate"
             )
+        if self.financing_pips_night is not None:
+            lines.append(f"held past 17:00 ET: {self.financing_pips_night:+.1f}p per night")
         ctx = [c for c in (self.regime, self.session) if c]
         if ctx:
             lines.append(" | ".join(ctx) + f" | score {self.total_score:.0f}"
@@ -130,7 +136,8 @@ def classify_urgency(extension_score: float, total_score: Optional[float]) -> st
     return URGENCY_NORMAL
 
 
-def build_alert(snapshot, verdict, features: Optional[dict] = None) -> Optional[Alert]:
+def build_alert(snapshot, verdict, features: Optional[dict] = None,
+                financing: Optional[dict] = None) -> Optional[Alert]:
     """
     Turn a scored snapshot plus its quality verdict into an Alert.
 
@@ -174,6 +181,8 @@ def build_alert(snapshot, verdict, features: Optional[dict] = None) -> Optional[
         reason=verdict.reason,
         warnings=list(verdict.warnings),
         as_of=getattr(snapshot, "as_of", None),
+        financing_pips_night=nightly_pips(
+            getattr(snapshot, "pair", ""), direction, entry, financing),
     )
 
 
@@ -186,6 +195,10 @@ class AlertSink:
 
     def send(self, alert: Alert) -> None:  # pragma: no cover - interface
         raise NotImplementedError
+
+    def notify(self, title: str, message: str) -> bool:
+        """Send a plain message. False when this sink has no way to deliver one."""
+        return False
 
 
 class CallableSink(AlertSink):
@@ -220,6 +233,12 @@ class WebhookSink(AlertSink):
         with httpx.Client(timeout=self.timeout) as client:
             resp = client.post(self.url, json=payload)
             resp.raise_for_status()
+
+    def notify(self, title: str, message: str) -> bool:
+        text = f"{title}\n{message}"
+        with httpx.Client(timeout=self.timeout) as client:
+            client.post(self.url, json={"text": text, "content": text}).raise_for_status()
+        return True
 
 
 class NtfySink(AlertSink):
@@ -263,6 +282,12 @@ class NtfySink(AlertSink):
             resp = client.send(self.request(alert))
             resp.raise_for_status()
 
+    def notify(self, title: str, message: str) -> bool:
+        with httpx.Client(timeout=self.timeout) as client:
+            client.post(self.url, content=message.encode("utf-8"),
+                        headers={"Title": title}).raise_for_status()
+        return True
+
 
 def make_sink(url: str) -> Optional[AlertSink]:
     """The right sink for a push URL: ntfy gets plain text, everything else JSON."""
@@ -282,18 +307,23 @@ def send_test(url: str, title: str, message: str, timeout: float = 10.0) -> Opti
     sink = make_sink(url)
     if sink is None:
         return "no URL configured"
+    sink.timeout = timeout
     try:
-        with httpx.Client(timeout=timeout) as client:
-            if isinstance(sink, NtfySink):
-                resp = client.post(url, content=message.encode("utf-8"),
-                                   headers={"Title": title})
-            else:
-                text = f"{title}\n{message}"
-                resp = client.post(url, json={"text": text, "content": text})
-            resp.raise_for_status()
+        sink.notify(title, message)
     except Exception as exc:
         return str(exc) or type(exc).__name__
     return None
+
+
+def notify_all(title: str, message: str, sinks: Sequence[AlertSink]) -> bool:
+    """Plain message to every sink, best-effort. True if at least one delivered it."""
+    delivered = False
+    for sink in sinks:
+        try:
+            delivered = sink.notify(title, message) or delivered
+        except Exception:
+            continue
+    return delivered
 
 
 def dispatch(alerts: Sequence[Alert], sinks: Sequence[AlertSink]) -> dict:

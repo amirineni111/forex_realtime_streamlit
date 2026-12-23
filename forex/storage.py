@@ -1,11 +1,12 @@
 from __future__ import annotations
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional
 
 from .models import ForexSnapshot, ForexQuote, ScanSummary
+from .rates import trade_financing_pips
 from .timeutil import parse_ts
 
 SQLITE_TIMEOUT = 30.0
@@ -228,6 +229,39 @@ class Storage:
                     acknowledged_at TEXT
                 );
 
+                -- One row: whether the price feed is up. Shared by the dashboard and the
+                -- alert runner so an outage is pushed once, not once per process.
+                CREATE TABLE IF NOT EXISTS feed_state (
+                    id                   INTEGER PRIMARY KEY CHECK (id = 1),
+                    consecutive_failures INTEGER DEFAULT 0,
+                    down_since           TEXT,
+                    last_error           TEXT,
+                    last_ok_at           TEXT,
+                    down_notified        INTEGER DEFAULT 0
+                );
+
+                -- OANDA overnight financing per pair (annual decimals).
+                CREATE TABLE IF NOT EXISTS financing_rates (
+                    pair              TEXT PRIMARY KEY,
+                    long_rate         REAL,
+                    short_rate        REAL,
+                    days_charged_json TEXT,
+                    fetched_at        TEXT DEFAULT CURRENT_TIMESTAMP
+                );
+
+                -- Mirror of forex_rates_daily in SQL Server. The *_obs_date columns say
+                -- which observation a forward-filled row is carrying.
+                CREATE TABLE IF NOT EXISTS central_bank_rates (
+                    trading_date         TEXT NOT NULL,
+                    ccy                  TEXT NOT NULL,
+                    policy_rate          REAL,
+                    yield_2y             REAL,
+                    yield_10y            REAL,
+                    policy_rate_obs_date TEXT,
+                    yield_10y_obs_date   TEXT,
+                    PRIMARY KEY (trading_date, ccy)
+                );
+
                 CREATE TABLE IF NOT EXISTS ml_sync_log (
                     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
                     kind                TEXT,
@@ -340,6 +374,9 @@ class Storage:
                 ("net_pips", "REAL"),
                 ("exit_ts", "TEXT"),
                 ("exit_reason", "TEXT"),
+                # Overnight financing, + credited / - charged. Recorded beside the
+                # result, not folded into r_multiple, so history stays comparable.
+                ("financing_pips", "REAL"),
             ],
         }
         for table, cols in migrations.items():
@@ -381,19 +418,18 @@ class Storage:
                 "pairs_scanned=?, summary_json=? WHERE id=?",
                 (summary.pairs_scanned, summary.model_dump_json(), scan_id),
             )
-            # Prune old runs
-            conn.execute(
-                "DELETE FROM forex_snapshots WHERE scan_id NOT IN "
-                f"(SELECT id FROM forex_scan_runs ORDER BY id DESC LIMIT {MAX_SCAN_RUNS})"
+            # Prune old runs, but never the last one that returned data: during an
+            # outage every run fails, and 20 failures used to erase the last good scan.
+            keep = (
+                f"SELECT id FROM (SELECT id FROM forex_scan_runs ORDER BY id DESC "
+                f"LIMIT {MAX_SCAN_RUNS}) UNION SELECT MAX(id) FROM forex_scan_runs "
+                f"WHERE pairs_scanned > 0"
             )
-            conn.execute(
-                "DELETE FROM forex_scan_logs WHERE scan_id NOT IN "
-                f"(SELECT id FROM forex_scan_runs ORDER BY id DESC LIMIT {MAX_SCAN_RUNS})"
-            )
-            conn.execute(
-                f"DELETE FROM forex_scan_runs WHERE id NOT IN "
-                f"(SELECT id FROM forex_scan_runs ORDER BY id DESC LIMIT {MAX_SCAN_RUNS})"
-            )
+            kept = [r[0] for r in conn.execute(keep) if r[0] is not None]
+            marks = ",".join("?" * len(kept))
+            conn.execute(f"DELETE FROM forex_snapshots WHERE scan_id NOT IN ({marks})", kept)
+            conn.execute(f"DELETE FROM forex_scan_logs WHERE scan_id NOT IN ({marks})", kept)
+            conn.execute(f"DELETE FROM forex_scan_runs WHERE id NOT IN ({marks})", kept)
 
     def log_pair(self, scan_id: int, pair: str, signal: Optional[str], error: Optional[str]) -> None:
         with self._connect() as conn:
@@ -451,10 +487,12 @@ class Storage:
             )
 
     def load_latest_snapshots(self) -> list:
+        """Snapshots of the last scan that returned data, skipping any failed since."""
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM forex_snapshots WHERE scan_id = "
-                "(SELECT MAX(id) FROM forex_scan_runs WHERE finished_at IS NOT NULL) "
+                "(SELECT MAX(id) FROM forex_scan_runs "
+                " WHERE finished_at IS NOT NULL AND pairs_scanned > 0) "
                 "ORDER BY total_score DESC"
             ).fetchall()
         return [dict(r) for r in rows]
@@ -474,6 +512,51 @@ class Storage:
                 "SELECT * FROM forex_scan_runs ORDER BY id DESC LIMIT 1"
             ).fetchone()
         return dict(row) if row else None
+
+    def load_last_good_scan(self) -> Optional[dict]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM forex_scan_runs WHERE finished_at IS NOT NULL "
+                "AND pairs_scanned > 0 ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        return dict(row) if row else None
+
+    # ── Feed health ─────────────────────────────────────────────────────────
+
+    def note_feed_result(self, error: Optional[str]) -> dict:
+        """Record whether a scan reached the feed. Returns the resulting state."""
+        with self._connect() as conn:
+            conn.execute("INSERT OR IGNORE INTO feed_state (id) VALUES (1)")
+            if error:
+                conn.execute(
+                    "UPDATE feed_state SET consecutive_failures=consecutive_failures+1, "
+                    "down_since=COALESCE(down_since, CURRENT_TIMESTAMP), last_error=? "
+                    "WHERE id=1", (error,))
+            else:
+                conn.execute(
+                    "UPDATE feed_state SET consecutive_failures=0, down_since=NULL, "
+                    "last_error=NULL, last_ok_at=CURRENT_TIMESTAMP WHERE id=1")
+        return self.load_feed_state()
+
+    def load_feed_state(self) -> dict:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM feed_state WHERE id=1").fetchone()
+        return dict(row) if row else {
+            "consecutive_failures": 0, "down_since": None, "last_error": None,
+            "last_ok_at": None, "down_notified": 0}
+
+    def claim_feed_notice(self, down: bool) -> bool:
+        """
+        Take responsibility for pushing the down (or recovered) notice.
+
+        True for exactly one caller per change, even with the dashboard and the alert
+        runner scanning at once. Call again with the opposite value to hand the claim
+        back if delivery fails.
+        """
+        with self._connect() as conn:
+            cur = conn.execute("UPDATE feed_state SET down_notified=? "
+                               "WHERE id=1 AND down_notified=?", (int(down), int(not down)))
+            return cur.rowcount == 1
 
     # ── Live quotes ─────────────────────────────────────────────────────────
 
@@ -500,6 +583,56 @@ class Storage:
                 "ORDER BY q.pair"
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def load_last_quote_time(self) -> Optional[str]:
+        """Broker timestamp of the newest stored quote: the age of the last good data."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT MAX(as_of) AS t FROM forex_quotes").fetchone()
+        return row["t"] if row else None
+
+    # ── Interest rates ──────────────────────────────────────────────────────
+
+    def save_financing(self, rows: List[dict]) -> int:
+        with self._connect() as conn:
+            conn.executemany(
+                "INSERT OR REPLACE INTO financing_rates "
+                "(pair,long_rate,short_rate,days_charged_json,fetched_at) "
+                "VALUES (?,?,?,?,CURRENT_TIMESTAMP)",
+                [(r["pair"], r["long_rate"], r["short_rate"],
+                  json.dumps(r.get("days_charged") or {})) for r in rows])
+        return len(rows)
+
+    def load_financing(self) -> dict:
+        """``{pair: {long_rate, short_rate, days_charged, fetched_at}}``."""
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM financing_rates").fetchall()
+        out = {}
+        for row in map(dict, rows):
+            raw = json.loads(row.pop("days_charged_json") or "{}")
+            row["days_charged"] = {int(k): v for k, v in raw.items()}
+            out[row["pair"]] = row
+        return out
+
+    _RATE_COLS = ("trading_date", "ccy", "policy_rate", "yield_2y", "yield_10y",
+                  "policy_rate_obs_date", "yield_10y_obs_date")
+
+    def save_central_bank_rates(self, rows: List[dict]) -> int:
+        with self._connect() as conn:
+            conn.executemany(
+                f"INSERT OR REPLACE INTO central_bank_rates ({','.join(self._RATE_COLS)}) "
+                f"VALUES ({','.join('?' * len(self._RATE_COLS))})",
+                [tuple(r.get(c) for c in self._RATE_COLS) for r in rows])
+        return len(rows)
+
+    def load_central_bank_rates(self) -> list:
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute(
+                "SELECT * FROM central_bank_rates ORDER BY trading_date, ccy").fetchall()]
+
+    def load_rates_max_date(self) -> Optional[str]:
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT MAX(trading_date) FROM central_bank_rates").fetchone()[0]
 
     # ── Watchlist ────────────────────────────────────────────────────────────
 
@@ -695,13 +828,16 @@ class Storage:
 
     def record_alert(self, alert, cooldown_minutes: Optional[int] = None) -> Optional[int]:
         """
-        Persist an alert unless the same pair+direction was already alerted inside the
-        cooldown window.
+        Persist an alert unless the same pair+direction is still open, or was already
+        alerted inside the cooldown window.
 
         Deduping here rather than at the sink is deliberate: the scanner re-runs every
         30-60 seconds and would otherwise re-fire the same setup on every tick for as
         long as it stays valid, which is precisely the behaviour that trains someone to
-        ignore the alerts. Returns the new row id, or None when suppressed.
+        ignore the alerts. The cooldown alone was not enough: a bracket stays open for
+        up to a day, so a setup that stayed valid re-fired every 45 minutes, and 740 of
+        the first 1,101 resolved alerts were repeats of one already open. Returns the
+        new row id, or None when suppressed.
         """
         window = self.ALERT_COOLDOWN_MINUTES if cooldown_minutes is None else cooldown_minutes
         with self._connect() as conn:
@@ -711,7 +847,8 @@ class Storage:
             # still match a row written in the same second.
             existing = None if window <= 0 else conn.execute(
                 "SELECT 1 FROM forex_alerts WHERE pair=? AND direction=? "
-                "AND created_at >= datetime('now', ?) LIMIT 1",
+                "AND (created_at >= datetime('now', ?) "
+                "     OR COALESCE(status,'open')='open') LIMIT 1",
                 (alert.pair, alert.direction, f"-{int(window)} minutes"),
             ).fetchone()
             if existing:
@@ -755,8 +892,9 @@ class Storage:
         """
         Close open alerts for ``pair`` whose stop or target was touched by a bar that
         opened after the alert was raised, or that have outlived ``max_hold_hours``
-        (closed at the last bar's close). Same stop-first convention as
-        ``evaluate_tracked_signals``. Returns the number of alerts closed.
+        (closed at the price when the limit was reached, see ``_timeout_exit``). Same
+        stop-first convention as ``evaluate_tracked_signals``. Returns the number of
+        alerts closed.
         """
         with self._connect() as conn:
             open_rows = [dict(r) for r in conn.execute(
@@ -791,7 +929,8 @@ class Storage:
                     closed += 1
                 continue
 
-            for b in forward:
+            held, late = self._split_at_deadline(forward, created, max_hold_hours)
+            for b in held:
                 hit_stop = b["low"] <= stop if long_side else b["high"] >= stop
                 hit_target = b["high"] >= target if long_side else b["low"] <= target
                 if hit_stop:
@@ -804,11 +943,13 @@ class Storage:
                 break
 
             if exit_reason is None:
-                if forward and aged_out:
-                    exit_price, exit_reason = forward[-1]["close"], "TIMEOUT"
-                    exit_ts = forward[-1].get("timestamp")
-                else:
+                if not (forward and aged_out):
                     continue
+                timed_out = self._timeout_exit(held, late, created, max_hold_hours)
+                if timed_out is None:
+                    continue
+                exit_price, exit_ts = timed_out
+                exit_reason = "TIMEOUT"
 
             with self._connect() as conn:
                 conn.execute(
@@ -826,15 +967,60 @@ class Storage:
                 (datetime.now(timezone.utc).isoformat(), alert_id),
             )
 
+    def _split_at_deadline(self, forward: List[dict], created: Optional[datetime],
+                           max_hold_hours: float) -> tuple:
+        """
+        Split bars into those a trade was still open for, and those after its limit.
+
+        Scans normally run every few minutes, so the newest bar *is* the time limit.
+        After an outage it can be days later, and a stop or target touched then belongs
+        to a trade that would already have been closed.
+        """
+        if created is None:
+            return forward, []
+        deadline = created + timedelta(hours=max_hold_hours)
+        held = [b for b in forward
+                if (self._parse_dt(b.get("timestamp")) or created) < deadline]
+        return held, forward[len(held):]
+
+    @classmethod
+    def _timeout_exit(cls, held: List[dict], late: List[dict], created: datetime,
+                      max_hold_hours: float) -> Optional[tuple]:
+        """
+        ``(price, timestamp)`` at which an expired trade closed.
+
+        Normally the close of the bar the limit fell in. If the market was shut at that
+        moment nothing could have been closed, so it is the first price after the
+        reopen, weekend gap included; None means wait for that price to exist.
+        """
+        deadline = created + timedelta(hours=max_hold_hours)
+        last = cls._parse_dt(held[-1].get("timestamp")) if held else None
+        if last is not None and deadline - last <= timedelta(hours=1):
+            return held[-1]["close"], held[-1].get("timestamp")
+        if late:
+            return late[0].get("open", late[0]["close"]), late[0].get("timestamp")
+        return None
+
+    def oldest_open_time(self, pair: str) -> Optional[datetime]:
+        """Earliest entry among this pair's open signals and alerts."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT entry_ts AS t FROM forex_signal_tracking "
+                "WHERE pair=? AND status='open' UNION ALL "
+                "SELECT created_at FROM forex_alerts "
+                "WHERE pair=? AND COALESCE(status,'open')='open'", (pair, pair)).fetchall()
+        times = [t for t in (self._parse_dt(r["t"]) for r in rows) if t is not None]
+        return min(times) if times else None
+
     def evaluate_tracked_signals(
         self, pair: str, bars: List[dict], max_hold_hours: float = 12.0,
     ) -> int:
         """
         Resolve open tracked signals for ``pair`` against forward M5 bars: a stop or
-        target touch closes the trade; otherwise it times out at the last close after
-        ``max_hold_hours``. Resolved trades feed forex_trade_outcomes (the same table the
-        Performance tab reads), so win-rate-by-signal calibrates itself over time.
-        Returns the number of signals resolved.
+        target touch closes the trade; otherwise it times out at the price when
+        ``max_hold_hours`` was reached. Resolved trades feed forex_trade_outcomes (the
+        same table the Performance tab reads), so win-rate-by-signal calibrates itself
+        over time. Returns the number of signals resolved.
 
         Accounting is net of transaction cost. Candles are mid prices, so a bracket
         that touches its mid target still costs the full spread to get in and out —
@@ -850,6 +1036,7 @@ class Storage:
 
         now = datetime.now(timezone.utc)
         pip_value = 0.01 if "JPY" in pair else 0.0001
+        financing = self.load_financing().get(pair)
         resolved = 0
 
         for row in open_rows:
@@ -863,11 +1050,16 @@ class Storage:
             # Forward bars only (OANDA timestamps share a format → string order is valid)
             forward = [b for b in bars if b.get("timestamp", "") > entry_ts]
 
+            created = self._parse_dt(row.get("created_at"))
+            # Measured from arming, except that bar data can be older than the row's
+            # wall-clock time in replays, where the limit must not cut it short.
+            held, late = self._split_at_deadline(forward, created, max_hold_hours)
+
             exit_price: Optional[float] = None
             outcome: Optional[str] = None
             exit_ts: Optional[str] = None
             exit_reason: Optional[str] = None
-            for b in forward:
+            for b in held:
                 hi, lo = b["high"], b["low"]
                 if direction == 1:
                     if lo <= stop:        # stop checked first = conservative
@@ -888,16 +1080,16 @@ class Storage:
                         exit_ts = b.get("timestamp")
                         break
 
-            created = self._parse_dt(row.get("created_at"))
             if outcome is None:
-                # Timeout: close at last available close once held longer than max_hold
                 aged_out = created is not None and (now - created).total_seconds() > max_hold_hours * 3600
-                if aged_out and forward:
-                    exit_price = forward[-1]["close"]
-                    exit_ts = forward[-1].get("timestamp")
-                    exit_reason = "TIMEOUT"
-                else:
-                    continue  # still live
+                timed_out = (
+                    self._timeout_exit(held, late, created, max_hold_hours)
+                    if aged_out and forward else None
+                )
+                if timed_out is None:
+                    continue  # still live, or waiting for the market to reopen
+                exit_price, exit_ts = timed_out
+                exit_reason = "TIMEOUT"
 
             gross_pips = round((exit_price - entry_price) * direction / pip_value, 1) if entry_price else 0.0
             # Full round-trip spread: entered at ask (long) / bid (short) and exited on
@@ -917,16 +1109,19 @@ class Storage:
                 hold_minutes = max(0, int((exit_dt - entry_dt).total_seconds() / 60))
             else:
                 hold_minutes = None
+            financing_pips = trade_financing_pips(
+                pair, direction, entry_price, financing, entry_dt, exit_dt)
 
             with self._connect() as conn:
                 conn.execute(
                     "INSERT INTO forex_trade_outcomes "
                     "(watchlist_id,tracking_id,pair,signal,entry_price,exit_price,exit_pips,"
                     "gross_pips,cost_pips,net_pips,r_multiple,outcome,hold_minutes,"
-                    "exit_ts,exit_reason) VALUES (0,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "exit_ts,exit_reason,financing_pips) "
+                    "VALUES (0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (row["id"], pair, row.get("signal"), entry_price, exit_price, net_pips,
                      gross_pips, cost_pips, net_pips, r_multiple, outcome, hold_minutes,
-                     exit_ts, exit_reason),
+                     exit_ts, exit_reason, financing_pips),
                 )
                 conn.execute(
                     "UPDATE forex_signal_tracking SET status='closed' WHERE id=?",
@@ -947,6 +1142,25 @@ class Storage:
                 "ORDER BY created_at DESC LIMIT ?", (status, limit),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def load_gate_performance(self, feature_version: int) -> dict:
+        """
+        Measured results of the entry-quality gate on the current signal timeframe:
+        ``{"passed": {...}, "rejected": {...}}`` with trades, win_rate and avg_r.
+        """
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT t.quality_passed AS q, COUNT(*) AS n, "
+                "       AVG(o.outcome='WIN') AS win_rate, AVG(o.r_multiple) AS avg_r, "
+                "       MIN(t.created_at) AS since "
+                "FROM forex_signal_tracking t JOIN forex_trade_outcomes o "
+                "  ON o.tracking_id=t.id "
+                "WHERE t.feature_version=? AND t.quality_passed IS NOT NULL "
+                "  AND o.r_multiple IS NOT NULL GROUP BY t.quality_passed",
+                (feature_version,)).fetchall()
+        by = {r["q"]: {"trades": r["n"], "win_rate": r["win_rate"], "avg_r": r["avg_r"],
+                       "since": r["since"][:10]} for r in rows}
+        return {"passed": by.get(1), "rejected": by.get(0)}
 
     # ── Model store / training data ─────────────────────────────────────────
 
@@ -1134,6 +1348,22 @@ class Storage:
                 "(SELECT MAX(prediction_date) FROM ml_predictions) ORDER BY pair"
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def load_ml_last_two_base_closes(self) -> tuple:
+        """Base closes of the two newest prediction dates, newest first."""
+        out = []
+        with self._connect() as conn:
+            dates = [r[0] for r in conn.execute(
+                "SELECT DISTINCT prediction_date FROM ml_predictions "
+                "ORDER BY prediction_date DESC LIMIT 2")]
+            for d in dates:
+                closes = {r["pair"]: r["base_close"] for r in conn.execute(
+                    "SELECT pair, base_close FROM ml_predictions "
+                    "WHERE prediction_date=? AND base_close IS NOT NULL", (d,))}
+                out.append({"prediction_date": d, "closes": closes})
+        while len(out) < 2:
+            out.append({"prediction_date": None, "closes": {}})
+        return tuple(out)
 
     def load_ml_predictions_for_target(self, target_date: str) -> list:
         with self._connect() as conn:

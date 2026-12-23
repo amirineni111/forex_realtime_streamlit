@@ -190,6 +190,24 @@ def sync_predictions(
     }
 
 
+def stale_base_date(storage) -> Optional[str]:
+    """
+    The date the newest predictions' closing prices really come from, if not their own.
+
+    When the upstream price load has not run, the daily job predicts from the previous
+    session's close but stamps the row with today's date. Every pair then repeats its
+    previous ``base_close`` exactly, which never happens across real sessions. Returns
+    that earlier prediction date, or None when the closes are genuine.
+    """
+    latest, previous = storage.load_ml_last_two_base_closes()
+    common = [p for p in latest["closes"] if p in previous["closes"]]
+    if len(common) < 3:
+        return None
+    if all(latest["closes"][p] == previous["closes"][p] for p in common):
+        return previous["prediction_date"]
+    return None
+
+
 # ── Reconciliation ──────────────────────────────────────────────────────────
 
 def implied_direction(prob_buy: Optional[float], prob_sell: Optional[float]) -> Optional[str]:

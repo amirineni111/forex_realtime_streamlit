@@ -9,6 +9,13 @@ from .models import ForexBar, ForexQuote
 from .pairs import spread_to_pips
 
 
+_WEEKDAYS = ("MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY")
+
+
+class OandaAuthError(RuntimeError):
+    """OANDA rejected the token. Retrying, or asking per pair, cannot help."""
+
+
 class OandaClient:
     def __init__(self, settings: AppSettings) -> None:
         self._base_url = settings.base_url
@@ -27,6 +34,12 @@ class OandaClient:
         url = f"{self._base_url}{path}"
         with httpx.Client(timeout=self._timeout) as client:
             resp = client.get(url, headers=self._headers(), params=params)
+            if resp.status_code == 401:
+                raise OandaAuthError(
+                    "OANDA rejected the API token (401 Unauthorized). Generate a new "
+                    "one, set OANDA_API_KEY in .env, then restart the dashboard and "
+                    "the alert runner."
+                )
             resp.raise_for_status()
             return resp.json()
 
@@ -67,9 +80,38 @@ class OandaClient:
                     ask=ask,
                     spread_pips=spread_to_pips(pair, spread),
                     as_of=price.get("time", now_str),
+                    tradeable=bool(price.get("tradeable", True)),
                 )
             )
         return quotes
+
+    def get_financing(self, pairs: List[str]) -> List[dict]:
+        """
+        OANDA's overnight financing rates: what holding each side past 17:00 ET costs.
+
+        ``long_rate`` / ``short_rate`` are annual decimals (0.05 = 5%); negative means
+        the position pays. ``days_charged`` maps weekday (0 = Monday) to the number of
+        days billed, which is how the weekend is charged on one weeknight.
+        """
+        account_id = self.resolve_account_id()
+        data = self._get(f"/v3/accounts/{account_id}/instruments",
+                         params={"instruments": ",".join(pairs)})
+        out = []
+        for inst in data.get("instruments", []):
+            fin = inst.get("financing") or {}
+            if fin.get("longRate") is None or fin.get("shortRate") is None:
+                continue
+            out.append({
+                "pair": inst.get("name", ""),
+                "long_rate": float(fin["longRate"]),
+                "short_rate": float(fin["shortRate"]),
+                "days_charged": {
+                    _WEEKDAYS.index(d["dayOfWeek"]): int(d.get("daysCharged", 0))
+                    for d in fin.get("financingDaysOfWeek", [])
+                    if d.get("dayOfWeek") in _WEEKDAYS
+                },
+            })
+        return out
 
     def get_candles(
         self,

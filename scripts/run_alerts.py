@@ -16,8 +16,11 @@ Always run from the project root:
     python scripts/run_alerts.py --sample-alert  # send a sample alert in the real format and exit
 
 Safe to run alongside the dashboard: both write to the same database, and the
-alert dedupe (one alert per pair+direction per 45 minutes) means a setup is only
-ever alerted once.
+alert dedupe (nothing new while the same pair+direction is still open) means a setup
+is only ever alerted once. The same goes for the "price feed down" message.
+
+Settings are read once at start: restart this after changing .env or the dashboard's
+pairs, timeframe or max spread.
 """
 from __future__ import annotations
 
@@ -75,10 +78,13 @@ def _stamp() -> str:
 
 def _scan_once(settings, storage, request, sinks, quiet: bool) -> None:
     summary = run_scan(settings, storage, request, alert_sinks=sinks)
-    if not quiet or summary.alerts_raised:
+    if summary.feed_error:
+        print(f"[{_stamp()}] FEED DOWN: {summary.feed_error}", flush=True)
+    elif not quiet or summary.alerts_raised:
+        stale = f", {summary.stale_pairs} stale" if summary.stale_pairs else ""
         print(f"[{_stamp()}] scanned {summary.pairs_scanned}, "
               f"{summary.signals_found} signals, {summary.alerts_raised} new alerts, "
-              f"{summary.errors} errors", flush=True)
+              f"{summary.errors} errors{stale}", flush=True)
     if summary.alerts_raised:
         for row in storage.load_alerts(limit=summary.alerts_raised, since_minutes=5):
             side = "LONG" if row["direction"] > 0 else "SHORT"
@@ -107,7 +113,9 @@ def main() -> int:
     ap.add_argument("--pairs", nargs="*", help="defaults to the dashboard's pair universe")
     ap.add_argument("--timeframe", default=prefs.get("signal_timeframe", "M15"),
                     choices=sorted(BAR_MINUTES), help="signal timeframe (default: dashboard's)")
-    ap.add_argument("--max-spread", type=float, default=2.0, help="max spread in pips")
+    ap.add_argument("--max-spread", type=float,
+                    default=prefs.get("max_spread_pips", 2.0),
+                    help="max spread in pips (default: dashboard's)")
     ap.add_argument("--lag", type=float, default=20.0,
                     help="seconds after each bar boundary to scan (default 20)")
     ap.add_argument("--weekend", action="store_true",

@@ -162,6 +162,32 @@ def fetch_predictions(settings: AppSettings, since: date) -> List[dict]:
     return sorted(deduped.values(), key=lambda r: (r["prediction_date"], r["pair"]))
 
 
+def fetch_rates(settings: AppSettings, since: date) -> List[dict]:
+    """Per-currency policy rates and yields from ``forex_rates_daily``."""
+    table = _validated_table(settings.rates_table)
+    fields = ("policy_rate", "yield_2y", "yield_10y")
+    dates = ("policy_rate_obs_date", "yield_10y_obs_date")
+    conn = _connect(settings)
+    try:
+        cursor = conn.cursor()
+        try:
+            cursor.execute(
+                f"SELECT trading_date, ccy, {', '.join(fields + dates)} FROM {table} "
+                "WHERE trading_date >= ? ORDER BY trading_date, ccy", since)
+            raw = cursor.fetchall()
+        finally:
+            cursor.close()
+    except Exception as exc:
+        raise MLSourceError(f"Query against {table} failed: {exc}") from exc
+    finally:
+        conn.close()
+    return [{
+        "trading_date": _as_iso_date(r[0]), "ccy": (r[1] or "").strip().upper(),
+        **{f: _as_float(r[2 + i]) for i, f in enumerate(fields)},
+        **{f: _as_iso_date(r[5 + i]) for i, f in enumerate(dates)},
+    } for r in raw]
+
+
 def test_connection(settings: AppSettings) -> dict:
     """Probe the source and report what is there. Used by the Settings tab."""
     table = _validated_table(settings.ml_predictions_table)

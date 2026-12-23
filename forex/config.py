@@ -28,6 +28,7 @@ class AppSettings(BaseModel):
     sql_trusted_connection: bool = False
     sql_login_timeout_seconds: int = 10
     ml_predictions_table: str = "forex_ml_predictions"
+    rates_table: str = "forex_rates_daily"
     ml_sync_min_interval_minutes: int = 30
     ml_initial_sync_days: int = 60
 
@@ -62,6 +63,7 @@ def get_settings() -> AppSettings:
         sql_trusted_connection=(os.getenv("SQL_TRUSTED_CONNECTION", "") or "").strip().lower()
         in ("yes", "true", "1"),
         ml_predictions_table=os.getenv("ML_PREDICTIONS_TABLE") or "forex_ml_predictions",
+        rates_table=os.getenv("FOREX_RATES_TABLE") or "forex_rates_daily",
         ml_sync_min_interval_minutes=int(os.getenv("ML_SYNC_MIN_INTERVAL_MINUTES", "30")),
         ml_initial_sync_days=int(os.getenv("ML_INITIAL_SYNC_DAYS", "60")),
     )

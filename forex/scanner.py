@@ -1,11 +1,11 @@
 from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
 from .config import AppSettings
-from .models import ForexSnapshot, ScanRequest, ScanSummary
-from .oanda import OandaClient
+from .models import ForexQuote, ForexSnapshot, ScanRequest, ScanSummary
+from .oanda import OandaAuthError, OandaClient
 from .storage import Storage
 from .indicators import (
     compute_all,
@@ -18,12 +18,97 @@ from .features import build_features, FEATURE_VERSION
 from .market_sessions import current_session, current_session_start_utc
 from .strength import calculate_strength, get_strength_for_pair, strength_bonus
 from . import quality as quality_gate
-from .alerts import AlertSink, build_alert, dispatch
-from .timeutil import hour_utc
+from .alerts import AlertSink, build_alert, dispatch, notify_all
+from .rates import refresh_financing
+from .timeutil import hour_utc, parse_ts
 
 
 # Bars making up a ~4h session-context fallback, per signal timeframe.
 _SESSION_FALLBACK_BARS = {"M5": 48, "M15": 16, "H1": 4}
+
+_BAR_MINUTES = {"M5": 5, "M15": 15, "M30": 30, "H1": 60, "H4": 240}
+
+# A price older than this is not one you could trade on. The pairs scanned here tick
+# every few seconds, so ten silent minutes means a closed market or a stuck feed.
+MAX_QUOTE_AGE = timedelta(minutes=10)
+
+# Failed scans in a row before "feed down" is pushed: one can be a network blip.
+FEED_DOWN_AFTER = 2
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _age(delta: timedelta) -> str:
+    minutes = int(delta.total_seconds() // 60)
+    return f"{minutes} min" if minutes < 120 else f"{minutes // 60} h"
+
+
+def stale_reason(quote: Optional[ForexQuote], last_bar_ts: Optional[str],
+                 timeframe: str, now: datetime) -> Optional[str]:
+    """
+    Why this pair's price must not be traded on, or None when it is live.
+
+    Judged on the data itself rather than a calendar, so weekends, holidays and a feed
+    that answers with old prices are all caught the same way.
+    """
+    if quote is None:
+        return "no live quote"
+    if not quote.tradeable:
+        return "market closed"
+    quoted = parse_ts(quote.as_of)
+    if quoted is None or now - quoted > MAX_QUOTE_AGE:
+        return "last quote " + (f"{_age(now - quoted)} old" if quoted else "undated")
+    # A bar is stamped with its open, so the newest complete one is already up to two
+    # bars old; the rest allows for quiet spells, when OANDA omits bars with no ticks.
+    limit = timedelta(minutes=3 * _BAR_MINUTES.get(timeframe, 15) + 15)
+    bar = parse_ts(last_bar_ts)
+    if bar is None or now - bar > limit:
+        return "last candle " + (f"{_age(now - bar)} old" if bar else "undated")
+    return None
+
+
+def _bars_covering_open(client, storage: Storage, pair: str, bars: List[dict],
+                        timeframe: str) -> List[dict]:
+    """
+    ``bars``, extended back to this pair's oldest open signal or alert if needed.
+
+    A scan fetches 200 bars (about two days of M15). After a longer outage an exit can
+    sit in the gap before them, and judging the trade on what is left would book the
+    wrong one.
+    """
+    oldest = storage.oldest_open_time(pair)
+    first = parse_ts(bars[0]["timestamp"])
+    if oldest is None or first is None or oldest >= first:
+        return bars
+    # Start before the entry, by more than a long weekend, so at least one bar precedes
+    # it: that is how the evaluator knows nothing is missing.
+    start = (oldest - timedelta(days=4)).strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
+    earlier = client.get_candles_range(pair, start, bars[0]["timestamp"], timeframe)
+    return [b.model_dump() for b in earlier
+            if b.timestamp < bars[0]["timestamp"]] + bars
+
+
+def _report_feed(storage: Storage, error: Optional[str],
+                 sinks: Optional[List[AlertSink]]) -> None:
+    """Record the feed's state and push one message when it goes down or recovers."""
+    state = storage.note_feed_result(error)
+    if not sinks:
+        return
+    if error and state["consecutive_failures"] >= FEED_DOWN_AFTER:
+        down, title = True, "Forex scanner: price feed down"
+        last = parse_ts(storage.load_last_quote_time())
+        message = f"{error}\nNo signals or alerts until this is fixed."
+        if last:
+            message += f" Last good price: {last:%Y-%m-%d %H:%M} UTC."
+    elif not error and state["down_notified"]:
+        down, title = False, "Forex scanner: price feed is back"
+        message = "Scanning again. Signals left open during the outage are being resolved."
+    else:
+        return
+    if storage.claim_feed_notice(down) and not notify_all(title, message, sinks):
+        storage.claim_feed_notice(not down)      # not delivered: let the next scan retry
 
 
 def _apply_scoring(s: ForexSnapshot, scoring: dict) -> None:
@@ -75,14 +160,23 @@ def run_scan(
     client = OandaClient(settings)
     summary = ScanSummary()
     scan_id = storage.start_scan()
+    now = _utcnow()
 
     # 1. Fetch live pricing for all pairs in one call
     quotes_by_pair: dict = {}
     try:
         quotes = client.get_pricing(request.pairs)
         quotes_by_pair = {q.pair: q for q in quotes}
+    except OandaAuthError as exc:
+        # Every other call would be refused the same way, so stop here.
+        summary.errors, summary.feed_error = 1, str(exc)
+        storage.log_pair(scan_id, "ALL", None, str(exc))
+        storage.finish_scan(scan_id, summary)
+        _report_feed(storage, summary.feed_error, alert_sinks)
+        return summary
     except Exception as exc:
-        storage.log_pair(scan_id, "ALL", None, f"Pricing fetch failed: {exc}")
+        summary.feed_error = f"Pricing fetch failed: {exc}"
+        storage.log_pair(scan_id, "ALL", None, summary.feed_error)
 
     # 2. Fetch candles per pair in parallel
     def _process_pair(pair: str):
@@ -91,7 +185,7 @@ def run_scan(
                 pair, granularity=request.signal_timeframe, count=200,
             )
             if not bars:
-                return pair, None, "No candle data", []
+                return pair, None, "No candle data", [], None
 
             bar_dicts = [b.model_dump() for b in bars]
             indicators = compute_all(bar_dicts)
@@ -248,17 +342,26 @@ def run_scan(
             pair, snapshot, error, m5_bars, ctx = future.result()
             if error:
                 summary.errors += 1
+                summary.feed_error = summary.feed_error or error
                 storage.log_pair(scan_id, pair, None, error)
             else:
                 snapshots.append(snapshot)
                 bars_by_pair[pair] = m5_bars
                 ctx_by_pair[pair] = ctx
                 summary.pairs_scanned += 1
+    if snapshots and quotes_by_pair:
+        summary.feed_error = None      # some pairs failing is not the feed being down
 
     # ── Sequential phase ────────────────────────────────────────────────────
     # Currency strength needs every pair's day change, and the model needs currency
     # strength, so both run here rather than inside the parallel fetch. All DB writes
     # are single-threaded in this block.
+    try:
+        refresh_financing(storage, client, request.pairs, now)
+    except Exception as exc:
+        storage.log_pair(scan_id, "ALL", None, f"Financing refresh failed: {exc}")
+    financing = storage.load_financing()
+
     model = _load_model(storage)
     # Only consulted when nothing is gating, so a shadow run is never mistaken for a
     # live one and the two can never both touch the same probability.
@@ -366,21 +469,43 @@ def run_scan(
         scoring_by_pair[s.pair] = scoring
         _apply_scoring(s, scoring)
 
+        # Applied last, so nothing above can put an actionable label back on.
+        stale = stale_reason(
+            quotes_by_pair.get(s.pair), bars_by_pair[s.pair][-1]["timestamp"],
+            request.signal_timeframe, now,
+        )
+        if stale:
+            summary.stale_pairs += 1
+            pre_gate_signal_by_pair.pop(s.pair, None)
+            if s.trade_signal != "AVOID":
+                s.trade_signal = "WATCH_ONLY"
+            s.risk_notes = f"STALE PRICE ({stale})" + (
+                f"; {s.risk_notes}" if s.risk_notes else "")
+
     # Forward-evaluate previously-tracked signals against this scan's fresh bars,
     # then arm any new actionable signals.
     _ACTIONABLE = ("STRONG_BUY", "BUY_CANDIDATE", "STRONG_SHORT", "SHORT_CANDIDATE")
     for s in snapshots:
         pair_bars = bars_by_pair.get(s.pair) or []
+        eval_bars = pair_bars
         if pair_bars:
             try:
+                eval_bars = _bars_covering_open(
+                    client, storage, s.pair, pair_bars, request.signal_timeframe)
+            except Exception as exc:
+                # Leave the open trades alone and try again next scan.
+                eval_bars = []
+                storage.log_pair(scan_id, s.pair, None, f"Bar backfill failed: {exc}")
+        if eval_bars:
+            try:
                 storage.evaluate_tracked_signals(
-                    s.pair, pair_bars, max_hold_hours=request.max_hold_hours,
+                    s.pair, eval_bars, max_hold_hours=request.max_hold_hours,
                 )
             except Exception as exc:
                 storage.log_pair(scan_id, s.pair, None, f"Tracking eval failed: {exc}")
             try:
                 storage.evaluate_alerts(
-                    s.pair, pair_bars, max_hold_hours=request.max_hold_hours,
+                    s.pair, eval_bars, max_hold_hours=request.max_hold_hours,
                 )
             except Exception as exc:
                 storage.log_pair(scan_id, s.pair, None, f"Alert eval failed: {exc}")
@@ -471,7 +596,8 @@ def run_scan(
     # the webhook is a convenience on top of it.
     new_alerts = []
     for s in snapshots:
-        alert = build_alert(s, verdicts_by_pair.get(s.pair))
+        alert = build_alert(s, verdicts_by_pair.get(s.pair),
+                            financing=financing.get(s.pair))
         if alert is None:
             continue
         try:
@@ -480,7 +606,7 @@ def run_scan(
             storage.log_pair(scan_id, s.pair, None, f"Alert record failed: {exc}")
             continue
         if alert_id is None:
-            continue          # inside the dedupe window
+            continue          # already open, or inside the dedupe window
         new_alerts.append((alert_id, alert))
 
     if new_alerts and alert_sinks:
@@ -505,4 +631,5 @@ def run_scan(
         storage.save_quotes(list(quotes_by_pair.values()))
 
     storage.finish_scan(scan_id, summary)
+    _report_feed(storage, summary.feed_error, alert_sinks)
     return summary

@@ -27,6 +27,8 @@ from forex.scanner import run_scan
 PAIRS = ["EUR_USD", "GBP_USD", "USD_JPY"]
 BASE = {"EUR_USD": 1.1000, "GBP_USD": 1.2700, "USD_JPY": 150.00}
 GRAN_MINUTES = {"M5": 5, "M15": 15, "H1": 60, "H4": 240}
+# When the stub's data is "now". The scanner refuses to act on prices that are old.
+NOW = datetime(2026, 7, 27, 0, 0, 30, tzinfo=timezone.utc)
 
 
 def _make_bars(
@@ -101,10 +103,16 @@ class StubOanda:
         pullback = self.pullback_bars if granularity == self.signal_timeframe else 0
         return _make_bars(pair, granularity, count, pullback_bars=pullback)
 
+    def get_financing(self, pairs):
+        return [{"pair": p, "long_rate": -0.0365, "short_rate": 0.01,
+                 "days_charged": {0: 1, 1: 1, 2: 3, 3: 1, 4: 1, 5: 0, 6: 0}}
+                for p in pairs]
+
 
 @pytest.fixture
 def env(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(scanner_mod, "OandaClient", StubOanda)
+    monkeypatch.setattr(scanner_mod, "_utcnow", lambda: NOW)
     storage = Storage(tmp_path / "scan.sqlite3")
     settings = AppSettings(oanda_api_key="stub", oanda_account_id="stub",
                            db_path=tmp_path / "scan.sqlite3")
