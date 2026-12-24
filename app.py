@@ -141,11 +141,17 @@ _init_state()
 
 def _build_settings() -> AppSettings:
     env_settings = get_settings()
+    api_key = st.session_state.oanda_api_key or env_settings.oanda_api_key
+    # The .env account ID belongs to the .env key and environment. With any other login
+    # leave it out, so the client looks up the right one.
+    env_login = (api_key == env_settings.oanda_api_key
+                 and st.session_state.oanda_env == env_settings.oanda_env)
     # Start from the environment so the SQL Server / ML block carries through,
     # then override only the OANDA fields the sidebar owns.
     return env_settings.model_copy(update={
-        "oanda_api_key": st.session_state.oanda_api_key or env_settings.oanda_api_key,
-        "oanda_account_id": st.session_state.oanda_account_id or env_settings.oanda_account_id,
+        "oanda_api_key": api_key,
+        "oanda_account_id": (st.session_state.oanda_account_id
+                             or (env_settings.oanda_account_id if env_login else None)),
         "oanda_env": st.session_state.oanda_env,
     })
 
@@ -252,6 +258,10 @@ def _fetch_live_mids(pairs: tuple, api_key: str, account_id: str, env: str) -> d
         # The key was refused, so asking again pair by pair cannot help.
         return {"prices": {}, "unavailable": [], "error": str(exc)}
     except Exception as batch_exc:
+        response = getattr(batch_exc, "response", None)
+        if response is None or response.status_code >= 500:
+            # An outage, not a bad instrument: going pair by pair would only repeat it.
+            return {"prices": {}, "unavailable": [], "error": str(batch_exc)}
         prices, unavailable = {}, []
         for pair in pairs:
             try:

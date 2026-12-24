@@ -8,8 +8,10 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+import httpx
 import pytest
 
+import forex.oanda as oanda_mod
 import forex.scanner as scanner_mod
 from forex.alerts import Alert, AlertSink
 from forex.models import ForexBar, ForexQuote, ScanRequest, ScanSummary
@@ -58,6 +60,52 @@ def _use(monkeypatch, client):
                         client if isinstance(client, type) else lambda s: client)
 
 
+def _client_answering(env, monkeypatch, statuses):
+    """A real client whose requests get ``statuses`` in turn, and the paths it asked for."""
+    settings, _ = env
+    left, seen = list(statuses), []
+
+    def answer(request):
+        seen.append(request.url.path)
+        return httpx.Response(left.pop(0), json={"prices": []})
+
+    real = httpx.Client
+    monkeypatch.setattr(oanda_mod.httpx, "Client",
+                        lambda **kw: real(transport=httpx.MockTransport(answer), **kw))
+    monkeypatch.setattr(oanda_mod, "RETRY_DELAYS", (0, 0))
+    return OandaClient(settings.model_copy(update={
+        "oanda_api_key": "s3cret-token", "oanda_account_id": "101-001-1234567-001"})), seen
+
+
+class TestFaultyServer:
+    """2026-12-24: OANDA mixed 401 and 504 with good answers to the same valid token."""
+
+    @pytest.mark.parametrize("statuses", [[401, 200], [504, 200], [504, 401, 200]])
+    def test_blip_is_retried(self, env, monkeypatch, statuses):
+        client, seen = _client_answering(env, monkeypatch, statuses)
+        assert client.get_pricing(["EUR_USD"]) == []
+        assert len(seen) == len(statuses)
+
+    def test_outage_is_reported_without_the_account_id(self, env, monkeypatch):
+        client, seen = _client_answering(env, monkeypatch, [504, 504, 504])
+        with pytest.raises(httpx.HTTPStatusError) as err:
+            client.get_pricing(["EUR_USD"])
+        assert len(seen) == 3 and "101-001-1234567-001" in seen[0]
+        assert "504" in str(err.value) and "1234567" not in str(err.value)
+
+    def test_bad_request_is_not_retried(self, env, monkeypatch):
+        client, seen = _client_answering(env, monkeypatch, [400])
+        with pytest.raises(httpx.HTTPStatusError) as err:
+            client.get_pricing(["NOT_REAL"])
+        assert len(seen) == 1 and err.value.response.status_code == 400
+        assert "1234567" not in str(err.value)
+
+    def test_a_set_account_id_skips_the_lookup(self, env, monkeypatch):
+        client, seen = _client_answering(env, monkeypatch, [200])
+        client.get_pricing(["EUR_USD"])
+        assert seen == ["/v3/accounts/101-001-1234567-001/pricing"]
+
+
 class TestRefusedToken:
     def test_scan_stops_after_one_request_and_says_why(self, env, monkeypatch):
         RefusedOanda.calls = 0
@@ -68,17 +116,10 @@ class TestRefusedToken:
         assert "401" in summary.feed_error
 
     def test_client_turns_401_into_an_auth_error_without_the_token(self, env, monkeypatch):
-        import httpx
-        import forex.oanda as oanda_mod
-
-        settings, _ = env
-        transport = httpx.MockTransport(lambda req: httpx.Response(401, json={}))
-        real = httpx.Client
-        monkeypatch.setattr(oanda_mod.httpx, "Client",
-                            lambda **kw: real(transport=transport, **kw))
-        client = OandaClient(settings.model_copy(update={"oanda_api_key": "s3cret-token"}))
+        client, seen = _client_answering(env, monkeypatch, [401, 401, 401])
         with pytest.raises(OandaAuthError) as err:
             client.get_pricing(["EUR_USD"])
+        assert len(seen) == 3
         assert "s3cret-token" not in str(err.value)
 
     def test_last_good_scan_survives_a_long_outage(self, env, monkeypatch):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 from typing import List, Optional
 from datetime import datetime, timezone
+import time
 
 import httpx
 
@@ -12,8 +13,13 @@ from .pairs import spread_to_pips
 _WEEKDAYS = ("MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY")
 
 
+# Seconds to wait before each retry. When OANDA's servers are faulty they answer 401 as
+# well as 5xx at random, valid token or not, and the same request soon works again.
+RETRY_DELAYS = (1.0, 2.0)
+
+
 class OandaAuthError(RuntimeError):
-    """OANDA rejected the token. Retrying, or asking per pair, cannot help."""
+    """OANDA refused the token on every try. Asking again per pair cannot help."""
 
 
 class OandaClient:
@@ -33,15 +39,30 @@ class OandaClient:
     def _get(self, path: str, params: Optional[dict] = None) -> dict:
         url = f"{self._base_url}{path}"
         with httpx.Client(timeout=self._timeout) as client:
-            resp = client.get(url, headers=self._headers(), params=params)
-            if resp.status_code == 401:
-                raise OandaAuthError(
-                    "OANDA rejected the API token (401 Unauthorized). Generate a new "
-                    "one, set OANDA_API_KEY in .env, then restart the dashboard and "
-                    "the alert runner."
-                )
-            resp.raise_for_status()
-            return resp.json()
+            for delay in (*RETRY_DELAYS, None):
+                resp = client.get(url, headers=self._headers(), params=params)
+                retryable = resp.status_code == 401 or resp.status_code >= 500
+                if delay is None or not retryable:
+                    break
+                time.sleep(delay)
+        tries = len(RETRY_DELAYS) + 1
+        if resp.status_code == 401:
+            raise OandaAuthError(
+                f"OANDA refused the API token {tries} times in a row (401 Unauthorized). "
+                "OANDA can do this to a valid token while its servers are faulty, so wait "
+                "for a few more scans first. If it keeps failing, generate a new token, set "
+                "OANDA_API_KEY in .env, then restart the dashboard and the alert runner."
+            )
+        if not resp.is_success:
+            # Not raise_for_status(): its message includes the URL, which contains the
+            # account ID, and scan errors are pushed to the phone.
+            status = f"HTTP {resp.status_code} {resp.reason_phrase}".strip()
+            raise httpx.HTTPStatusError(
+                f"OANDA's servers are failing ({status}, {tries} tries)"
+                if resp.status_code >= 500 else f"OANDA rejected the request ({status})",
+                request=resp.request, response=resp,
+            )
+        return resp.json()
 
     def resolve_account_id(self) -> str:
         """Fetch first account ID if not already set; validates the API key."""

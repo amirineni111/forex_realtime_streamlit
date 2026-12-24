@@ -21,14 +21,18 @@ is only ever alerted once. The same goes for the "price feed down" message.
 
 Settings are read once at start: restart this after changing .env or the dashboard's
 pairs, timeframe or max spread.
+
+Everything printed while scanning is also kept in logs/forex_alerts.log.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -42,7 +46,11 @@ from forex.scanner import run_scan  # noqa: E402
 from forex.storage import Storage  # noqa: E402
 
 PREFS_PATH = Path("data/app_preferences.json")
+LOG_PATH = Path(__file__).resolve().parent.parent / "logs" / "forex_alerts.log"
 BAR_MINUTES = {"M5": 5, "M15": 15, "M30": 30, "H1": 60}
+
+_log = logging.getLogger("forex.run_alerts")
+_log.addHandler(logging.NullHandler())
 
 
 def _prefs() -> dict:
@@ -76,23 +84,41 @@ def _stamp() -> str:
     return datetime.now(US_EASTERN).strftime("%H:%M:%S")
 
 
+def start_log(path: Path = LOG_PATH) -> logging.Handler:
+    """Keep the runner's output in a file: 1 MB each, the current one plus five older."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handler = RotatingFileHandler(path, maxBytes=1_000_000, backupCount=5, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    _log.addHandler(handler)
+    _log.setLevel(logging.INFO)
+    _log.propagate = False
+    return handler
+
+
+def _say(message: str, level: int = logging.INFO, exc_info: bool = False) -> None:
+    """Log, then print. In that order: selecting text in the console window blocks print."""
+    _log.log(level, message, exc_info=exc_info)
+    print(f"[{_stamp()}] {message}", flush=True)
+
+
 def _scan_once(settings, storage, request, sinks, quiet: bool) -> None:
     summary = run_scan(settings, storage, request, alert_sinks=sinks)
     if summary.feed_error:
-        print(f"[{_stamp()}] FEED DOWN: {summary.feed_error}", flush=True)
+        _say(f"FEED DOWN: {summary.feed_error}", logging.ERROR)
     elif not quiet or summary.alerts_raised:
         stale = f", {summary.stale_pairs} stale" if summary.stale_pairs else ""
-        print(f"[{_stamp()}] scanned {summary.pairs_scanned}, "
-              f"{summary.signals_found} signals, {summary.alerts_raised} new alerts, "
-              f"{summary.errors} errors{stale}", flush=True)
+        _say(f"scanned {summary.pairs_scanned}, "
+             f"{summary.signals_found} signals, {summary.alerts_raised} new alerts, "
+             f"{summary.errors} errors{stale}",
+             logging.WARNING if summary.errors else logging.INFO)
     if summary.alerts_raised:
         for row in storage.load_alerts(limit=summary.alerts_raised, since_minutes=5):
             side = "LONG" if row["direction"] > 0 else "SHORT"
             status = "pushed" if row.get("delivered") else (
                 f"push failed - {row['delivery_error']}" if row.get("delivery_error")
                 else "console only")
-            print(f"  {row['urgency']} {side} {row['pair']} @ {row['entry']:g} "
-                  f"SL {row['stop']:g} TP {row['target']:g} ({status})", flush=True)
+            _say(f"  {row['urgency']} {side} {row['pair']} @ {row['entry']:g} "
+                 f"SL {row['stop']:g} TP {row['target']:g} ({status})")
 
 
 def _sample_alert() -> Alert:
@@ -157,8 +183,8 @@ def main() -> int:
                           signal_timeframe=args.timeframe)
     sinks = [sink] if sink else []
     push = f"push -> {sink.name}" if sink else "console only (no FOREX_ALERT_WEBHOOK_URL)"
-    print(f"Watching {len(pairs)} pairs on {args.timeframe}; {push}. Ctrl+C to stop.",
-          flush=True)
+    start_log()
+    _say(f"Watching {len(pairs)} pairs on {args.timeframe}; {push}. Ctrl+C to stop.")
 
     if args.once:
         _scan_once(settings, storage, request, sinks, quiet=False)
@@ -175,9 +201,9 @@ def main() -> int:
             try:
                 _scan_once(settings, storage, request, sinks, args.quiet)
             except Exception as exc:  # keep the loop alive through network blips
-                print(f"[{_stamp()}] scan failed: {exc}", flush=True)
+                _say(f"scan failed: {exc}", logging.ERROR, exc_info=True)
     except KeyboardInterrupt:
-        print("stopped")
+        _say("stopped")
     return 0
 
 

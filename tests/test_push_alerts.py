@@ -10,6 +10,7 @@ from forex.alerts import (
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import run_alerts  # noqa: E402
 from run_alerts import next_wake, pairs_from_prefs  # noqa: E402
 
 
@@ -61,6 +62,25 @@ def test_next_wake_lands_just_after_the_next_m15_close():
     assert next_wake(early, 15, 20) == datetime(2026, 9, 24, 18, 45, 20, tzinfo=timezone.utc)
     hourly = datetime(2026, 9, 24, 18, 0, 30, tzinfo=timezone.utc)
     assert next_wake(hourly, 60, 20) == datetime(2026, 9, 24, 19, 0, 20, tzinfo=timezone.utc)
+
+
+def test_runner_output_reaches_the_log_file(tmp_path, capsys):
+    path = tmp_path / "logs" / "runner.log"
+    handler = run_alerts.start_log(path)
+    try:
+        run_alerts._say("FEED DOWN: HTTP 504", run_alerts.logging.ERROR)
+        try:
+            raise ValueError("bad bar")
+        except ValueError as exc:
+            run_alerts._say(f"scan failed: {exc}", run_alerts.logging.ERROR, exc_info=True)
+    finally:
+        run_alerts._log.removeHandler(handler)
+        handler.close()
+    text = path.read_text(encoding="utf-8")
+    assert "ERROR FEED DOWN: HTTP 504" in text
+    assert "scan failed: bad bar" in text and "Traceback" in text
+    out = capsys.readouterr().out
+    assert "FEED DOWN: HTTP 504" in out and "Traceback" not in out
 
 
 def test_pairs_from_prefs_matches_the_dashboard_parsing():
